@@ -697,3 +697,176 @@ func TestInvalidKeys(t *testing.T) {
 		}
 	}
 }
+
+// invalidEd25519KeySizes are malformed Ed25519 public key lengths, which
+// used to make signature verification panic (CVE-2020-9283).
+var invalidEd25519KeySizes = []int{0, 1, ed25519.PublicKeySize - 1, ed25519.PublicKeySize + 1, ed25519.PrivateKeySize}
+
+// marshalEd25519Wire returns the SSH wire encoding of an ssh-ed25519 public
+// key with the given raw key bytes, regardless of their length.
+func marshalEd25519Wire(keyBytes []byte) []byte {
+	return Marshal(&struct {
+		Name     string
+		KeyBytes []byte
+	}{KeyAlgoED25519, keyBytes})
+}
+
+// invalidSizeEd25519Signer is a Signer presenting a malformed (short)
+// Ed25519 public key, as a malicious peer could send on the wire.
+type invalidSizeEd25519Signer struct{}
+
+func (invalidSizeEd25519Signer) PublicKey() PublicKey {
+	return ed25519PublicKey(make([]byte, ed25519.PublicKeySize-1))
+}
+
+func (invalidSizeEd25519Signer) Sign(_ io.Reader, data []byte) (*Signature, error) {
+	return &Signature{
+		Format: KeyAlgoED25519,
+		Blob:   make([]byte, ed25519.SignatureSize),
+	}, nil
+}
+
+func TestParseInvalidSizeEd25519PublicKey(t *testing.T) {
+	for _, size := range invalidEd25519KeySizes {
+		blob := marshalEd25519Wire(make([]byte, size))
+		if _, err := ParsePublicKey(blob); err == nil {
+			t.Errorf("ParsePublicKey accepted an Ed25519 public key of size %d", size)
+		}
+
+		line := KeyAlgoED25519 + " " + base64.StdEncoding.EncodeToString(blob) + " user@host"
+		if _, _, _, _, err := ParseAuthorizedKey([]byte(line)); err == nil {
+			t.Errorf("ParseAuthorizedKey accepted an Ed25519 public key of size %d", size)
+		}
+	}
+
+	pub, err := ParsePublicKey(marshalEd25519Wire(make([]byte, ed25519.PublicKeySize)))
+	if err != nil {
+		t.Fatalf("ParsePublicKey rejected a well-sized Ed25519 public key: %v", err)
+	}
+	if pub.Type() != KeyAlgoED25519 {
+		t.Errorf("got key type %q, want %q", pub.Type(), KeyAlgoED25519)
+	}
+}
+
+func TestParseCertInvalidSizeEd25519PublicKey(t *testing.T) {
+	short := ed25519PublicKey(make([]byte, ed25519.PublicKeySize-1))
+	sig := &Signature{
+		Format: KeyAlgoED25519,
+		Blob:   make([]byte, ed25519.SignatureSize),
+	}
+
+	signatureKeyCert := &Certificate{
+		Nonce:        []byte{},
+		Key:          testPublicKeys["ecdsa"],
+		CertType:     UserCert,
+		ValidBefore:  CertTimeInfinity,
+		Reserved:     []byte{},
+		SignatureKey: short,
+		Signature:    sig,
+	}
+	if _, err := ParsePublicKey(signatureKeyCert.Marshal()); err == nil {
+		t.Error("ParsePublicKey accepted a certificate signed by a malformed Ed25519 key")
+	}
+
+	keyCert := &Certificate{
+		Nonce:        []byte{},
+		Key:          short,
+		CertType:     UserCert,
+		ValidBefore:  CertTimeInfinity,
+		Reserved:     []byte{},
+		SignatureKey: testPublicKeys["ecdsa"],
+		Signature:    sig,
+	}
+	if _, err := ParsePublicKey(keyCert.Marshal()); err == nil {
+		t.Error("ParsePublicKey accepted a certificate for a malformed Ed25519 key")
+	}
+}
+
+func TestNewPublicKeyInvalidSizeEd25519(t *testing.T) {
+	for _, size := range invalidEd25519KeySizes {
+		if _, err := NewPublicKey(ed25519.PublicKey(make([]byte, size))); err == nil {
+			t.Errorf("NewPublicKey accepted an Ed25519 public key of size %d", size)
+		}
+	}
+}
+
+func TestVerifyInvalidSizeEd25519PublicKey(t *testing.T) {
+	for _, size := range invalidEd25519KeySizes {
+		key := ed25519PublicKey(make([]byte, size))
+		sig := &Signature{
+			Format: KeyAlgoED25519,
+			Blob:   make([]byte, ed25519.SignatureSize),
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("Verify panicked on an Ed25519 public key of size %d: %v", size, r)
+				}
+			}()
+			if err := key.Verify([]byte("data"), sig); err == nil {
+				t.Errorf("Verify succeeded with an Ed25519 public key of size %d", size)
+			}
+		}()
+	}
+}
+
+func TestClientRejectsInvalidSizeEd25519HostKey(t *testing.T) {
+	c1, c2, err := netPipe()
+	if err != nil {
+		t.Fatalf("netPipe: %v", err)
+	}
+	defer c1.Close()
+	defer c2.Close()
+
+	serverConf := &ServerConfig{NoClientAuth: true}
+	serverConf.AddHostKey(invalidSizeEd25519Signer{})
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		NewServerConn(c1, serverConf)
+	}()
+
+	clientConf := &ClientConfig{
+		User:            "testuser",
+		HostKeyCallback: InsecureIgnoreHostKey(),
+	}
+	if _, _, _, err := NewClientConn(c2, "", clientConf); err == nil {
+		t.Fatal("client accepted a malformed Ed25519 host key")
+	}
+	c2.Close()
+	<-serverDone
+}
+
+func TestServerRejectsInvalidSizeEd25519ClientKey(t *testing.T) {
+	c1, c2, err := netPipe()
+	if err != nil {
+		t.Fatalf("netPipe: %v", err)
+	}
+	defer c1.Close()
+	defer c2.Close()
+
+	serverConf := &ServerConfig{
+		PublicKeyCallback: func(conn ConnMetadata, key PublicKey) (*Permissions, error) {
+			return nil, nil
+		},
+	}
+	serverConf.AddHostKey(testSigners["ecdsa"])
+	serverErr := make(chan error, 1)
+	go func() {
+		_, _, _, err := NewServerConn(c1, serverConf)
+		serverErr <- err
+	}()
+
+	clientConf := &ClientConfig{
+		User:            "testuser",
+		Auth:            []AuthMethod{PublicKeys(invalidSizeEd25519Signer{})},
+		HostKeyCallback: InsecureIgnoreHostKey(),
+	}
+	if _, _, _, err := NewClientConn(c2, "", clientConf); err == nil {
+		t.Fatal("client authenticated with a malformed Ed25519 public key")
+	}
+	c2.Close()
+	if err := <-serverErr; err == nil {
+		t.Fatal("server accepted a malformed Ed25519 public key")
+	}
+}
