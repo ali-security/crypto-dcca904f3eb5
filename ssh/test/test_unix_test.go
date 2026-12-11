@@ -35,6 +35,7 @@ HostKey {{.Dir}}/id_rsa
 HostKey {{.Dir}}/id_dsa
 HostKey {{.Dir}}/id_ecdsa
 HostCertificate {{.Dir}}/id_rsa-cert.pub
+HostKeyAlgorithms +ssh-rsa-cert-v01@openssh.com
 Pidfile {{.Dir}}/sshd.pid
 #UsePrivilegeSeparation no
 KeyRegenerationInterval 3600

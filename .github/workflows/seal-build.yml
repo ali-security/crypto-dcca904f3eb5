@@ -1,0 +1,212 @@
+name: Seal build
+
+# golang.org/x/crypto had no CI of its own in 2019 (it was tested by the Go
+# build dashboard with `go test ./...` on the then-supported Go releases).
+# This workflow packs the module zip and runs that suite on Linux, Windows and macOS.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'go test package pattern/flags to run; empty runs the full suite'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  # Go 1.12 accepts a single GOPROXY URL only (no comma-separated list).
+  GOPROXY: https://proxy.golang.org
+
+jobs:
+  module-zip:
+    name: Module zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      # Only used to build the x/mod zip helper (x/mod v0.24.0 needs Go >= 1.22);
+      # the module zip format does not depend on the Go version.
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.23'
+        cache: false
+
+    - name: Build module zip helper
+      run: |
+        set -eux
+        HELPER=$(mktemp -d)
+        cp "$GITHUB_WORKSPACE/.github/create_mod.go" "$HELPER/"
+        cd "$HELPER"
+        go mod init example.com/mod
+        go get golang.org/x/mod@v0.24.0
+        go build -o "$RUNNER_TEMP/create_mod" .
+
+    - name: Create module zip
+      run: |
+        set -eux
+        mkdir -p "$RUNNER_TEMP/out"
+        # .github only holds this build workflow and its helper; it is not part
+        # of the published module zip.
+        rm -rf "$GITHUB_WORKSPACE/.github"
+        "$RUNNER_TEMP/create_mod" golang.org/x/crypto v0.0.0-20190605123033-f99c8df09eb5 "$GITHUB_WORKSPACE" "$RUNNER_TEMP/out/v0.0.0-20190605123033-f99c8df09eb5.zip"
+        unzip -l "$RUNNER_TEMP/out/v0.0.0-20190605123033-f99c8df09eb5.zip" | tail -n 1
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: module-zip
+        path: ${{ runner.temp }}/out/v0.0.0-20190605123033-f99c8df09eb5.zip
+        if-no-files-found: error
+
+  test:
+    name: Test (${{ matrix.os }}, Go ${{ matrix.go }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        # Go 1.12 was the current release on 2019-06-05 (go.mod predates the
+        # `go` directive). ubuntu-22.04 ships OpenSSH 8.9, which still supports
+        # the DSA keys the ssh/agent and ssh/test suites load into the system
+        # ssh-agent/sshd; ubuntu-24.04's OpenSSH 9.6 rejects them.
+        - os: ubuntu-22.04
+          go: '1.12'
+          ldflags: ''
+        - os: windows-latest
+          go: '1.12'
+          ldflags: ''
+        # Go < 1.23 binaries lack LC_UUID and are killed by dyld on current macOS
+        # runners (and Go 1.12 has no darwin/arm64), so the macOS leg uses Go 1.23.
+        # -checklinkname=0 lets the 2019 x/sys pull-linknames link under Go 1.23.
+        - os: macos-latest
+          go: '1.23'
+          ldflags: '-ldflags=-checklinkname=0'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: ${{ matrix.go }}
+        cache: false
+
+    - name: Download dependencies
+      run: go mod download
+
+    - name: Verify dependencies
+      run: go mod verify
+
+    - name: Build
+      run: |
+        set -eux
+        go version
+        go build -v ${{ matrix.ldflags }} ./...
+
+    - name: Build sshd password test module
+      if: runner.os == 'Linux'
+      # ssh/test TestMultiAuth needs this PAM-less shim; it skips without it.
+      run: gcc -Wall -shared -o ssh/test/sshd_test_pw.so -fPIC ssh/test/sshd_test_pw.c
+
+    - name: Run tests
+      run: |
+        set -euxo pipefail
+        PKGS=(${{ inputs.test-filter || './...' }})
+        SKIP=()
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          # macOS runner TMPDIR (/var/folders/...) makes ssh-agent's Unix socket
+          # path exceed the sun_path limit in ssh/agent tests; use a short one.
+          export TMPDIR=/tmp
+          # ssh/agent TestAgent and TestLockOpenSSHAgent add DSA keys to the system
+          # ssh-agent; macOS ships OpenSSH 9.x built without DSA, so the agent
+          # answers "agent: failure". Both run and pass on the Linux leg (OpenSSH 8.9).
+          echo "macOS: not running ssh/agent TestAgent, TestLockOpenSSHAgent (system ssh-agent lacks DSA; covered on Linux leg)"
+          SKIP=(-skip '^(TestAgent|TestLockOpenSSHAgent)$')
+          if [ -z "${{ inputs.test-filter }}" ]; then
+            # Every test in ssh/test drives the system sshd. On macOS runners
+            # sshd-session fails with "BSM audit: setaudit_addr failed"
+            # (golang/go#64959; this 2019 snapshot predates upstream's
+            # skipIfIssue64959). The package runs in full on the Linux leg.
+            echo "macOS: excluding package golang.org/x/crypto/ssh/test (system sshd unusable, golang/go#64959)"
+            PKGS=($(go list ./... | grep -v '^golang.org/x/crypto/ssh/test$'))
+          fi
+        fi
+        RUNENV=()
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          # ssh/agent's OpenSSH-interop tests exec the first `ssh-agent` on PATH and
+          # dial its SSH_AUTH_SOCK as a Unix socket. On Windows runners that is Git's
+          # MSYS ssh-agent (Cygwin-emulated socket, "dead network" from Go) or the
+          # Windows OpenSSH service binary (no -s mode). Hide both from go test so
+          # those tests take their own "could not find ssh-agent" skip; they run and
+          # pass against a real OpenSSH agent on the Linux leg.
+          TEST_PATH=""
+          IFS=':' read -r -a PATH_DIRS <<< "$PATH"
+          for d in "${PATH_DIRS[@]}"; do
+            if [ -e "$d/ssh-agent" ] || [ -e "$d/ssh-agent.exe" ]; then
+              echo "Windows: removing $d from the go test PATH (contains ssh-agent)"
+              continue
+            fi
+            TEST_PATH="${TEST_PATH:+$TEST_PATH:}$d"
+          done
+          RUNENV=(env "PATH=$TEST_PATH")
+          echo "Windows: ssh/agent TestAgent, TestCert, TestAuth, TestLockOpenSSHAgent, TestAgentExtensions, TestSetupForwardAgent will skip (no Unix-socket OpenSSH ssh-agent exists on Windows; covered on the Linux leg)"
+        fi
+        ${RUNENV[@]+"${RUNENV[@]}"} go test -count=1 -v ${{ matrix.ldflags }} ${SKIP[@]+"${SKIP[@]}"} "${PKGS[@]}" 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+
+    - name: Test summary
+      if: always()
+      run: |
+        set -eu
+        LOG="$RUNNER_TEMP/go-test.log"
+        # Go < 1.14 prints a test's t.Log/t.Skip lines AFTER its "--- SKIP" line,
+        # newer Go prints them before; attribute the reason in either order.
+        awk -v os="$RUNNER_OS" '
+          { sub(/\r$/, "") }
+          /^=== (RUN|CONT|NAME) / { cur = $3; pend = 0; next }
+          /^[ \t]+[A-Za-z0-9_]+\.go:[0-9]+: / {
+            m = $0; sub(/^[ \t]+/, "", m)
+            if (pend) { if (sreason[pend] == "") sreason[pend] = m; next }
+            if (cur != "" && !(tolower(msg[cur]) ~ /skip/ && tolower(m) !~ /skip/)) msg[cur] = m
+            next
+          }
+          /^[ \t]*--- SKIP:/ {
+            skip++
+            sname[++ns] = $3; sreason[ns] = msg[$3]
+            pend = (sreason[ns] == "") ? ns : 0
+            next
+          }
+          /^[ \t]*--- PASS:/ { pass++; pend = 0; next }
+          /^[ \t]*--- FAIL:/ { fail++; pend = 0; next }
+          /^(ok|FAIL|\?)[ \t]/ {
+            if ($1 == "ok") pok++
+            if ($1 == "FAIL") pfail++
+            print
+            for (i = 1; i <= ns; i++) {
+              r = sreason[i]
+              if (r == "") r = "(no message)"
+              if (os == "Windows" && r ~ /could not find ssh-agent/) {
+                r = r " (OS limitation: these tests drive a real OpenSSH ssh-agent over a Unix socket via `ssh-agent -s`; Windows has no such agent - its OpenSSH agent is a named-pipe service and Git MSYS ssh-agent uses Cygwin-emulated sockets Go cannot dial. Runs and passes on the Linux leg.)"
+                agentskip++
+              }
+              print "  SKIP " sname[i] " -- " r
+              delete sname[i]; delete sreason[i]
+            }
+            ns = 0; pend = 0
+            delete msg
+            next
+          }
+          END {
+            if (agentskip > 0) printf "Windows: %d ssh/agent OpenSSH-interop tests skipped (no Unix-socket OpenSSH ssh-agent exists on Windows; they run and pass on the Linux leg)\n", agentskip
+            printf "packages ok: %d, packages FAIL: %d\n", pok, pfail
+            printf "tests passed: %d, tests failed: %d, tests skipped: %d\n", pass, fail, skip
+          }
+        ' "$LOG"
