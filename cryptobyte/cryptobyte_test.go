@@ -92,6 +92,25 @@ func TestBytes(t *testing.T) {
 	}
 }
 
+// TestReadNegativeLength checks that a negative length, such as a uint32 ASN.1
+// length of 2**31 or more converted to int on a 32-bit platform
+// (CVE-2020-7919), is rejected instead of panicking.
+func TestReadNegativeLength(t *testing.T) {
+	for _, n := range []int{-1, -2147483643} {
+		s := String([]byte{0x30, 0x84, 0x7f, 0xff, 0xff, 0xff})
+		var got []byte
+		if s.ReadBytes(&got, n) {
+			t.Errorf("ReadBytes(%d) = true, want false", n)
+		}
+		if s.Skip(n) {
+			t.Errorf("Skip(%d) = true, want false", n)
+		}
+		if len(s) != 6 {
+			t.Errorf("len(s) = %d, want 6 after rejected read of %d", len(s), n)
+		}
+	}
+}
+
 func TestUint8(t *testing.T) {
 	var b Builder
 	b.AddUint8(42)
